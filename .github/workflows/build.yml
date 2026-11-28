@@ -2,38 +2,312 @@ name: Build ZOYY NEBULA
 
 on:
   push:
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MC_VERSION: "1.21.11"
+  # Fabric documents Loom 1.14 for Minecraft 1.21.11 (the last obfuscated release).
+  # Loom and Gradle are a PAIR: Loom 1.14 <-> Gradle 9.2.1. Both are fixed here on purpose,
+  # so a newer "latest" Loom can never be paired with an incompatible Gradle again.
+  LOOM_VERSION: "1.14-SNAPSHOT"
+  GRADLE_VERSION: "9.2.1"
+  JAR_NAME: "ZOYY-NEBULA-CLIENT.jar"
+  # Only used if Fabric's metadata servers cannot be reached (all three verified to exist).
+  FALLBACK_YARN: "1.21.11+build.4"
+  FALLBACK_LOADER: "0.18.4"
+  FALLBACK_FABRIC_API: "0.141.3+1.21.11"
 
 jobs:
   build:
+    name: Build mod JAR
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v6
 
-      - name: Extract source zip
-        run: unzip -q ZOYY-NEBULA-v2.zip
+      # Works whether the project sits in the repo root or inside a sub-folder (e.g. zoyy_v7/).
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          set -euo pipefail
+          found="$(find . -maxdepth 3 -type f -name build.gradle \
+            -not -path '*/.git/*' -not -path '*/node_modules/*' \
+            -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f2)"
+          if [ -z "$found" ]; then
+            echo "::error::build.gradle was not found (searched 3 levels deep). Upload the project files to the repository."
+            exit 1
+          fi
+          if [ ! -f "$found/settings.gradle" ]; then
+            echo "::error::$found contains build.gradle but no settings.gradle."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$found" >> "$GITHUB_ENV"
+          echo "Gradle project directory: $found"
+          ls -la "$found"
 
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: 21
+          java-version: "21"
 
-      - name: Resolve real Fabric versions for Minecraft 1.21.11
-        working-directory: zoyy-nebula
-        run: python3 tools/resolve_versions.py 1.21.11
+      # Looks up the real current Yarn / Loader / Fabric API builds and verifies each one exists.
+      # Any lookup problem falls back to known-good versions instead of failing the build.
+      - name: Resolve Fabric versions
+        working-directory: ${{ env.PROJECT_DIR || '.' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, time
+          import urllib.error, urllib.parse, urllib.request
 
-      - uses: gradle/actions/setup-gradle@v4
+          MC = os.environ["MC_VERSION"]
+          PROPS = "gradle.properties"
+          HEADERS = {"User-Agent": "zoyy-nebula-ci"}
+          MAVEN = "https://maven.fabricmc.net"
+
+
+          def fetch(url, tries=4):
+              last = None
+              for i in range(tries):
+                  try:
+                      req = urllib.request.Request(url, headers=HEADERS)
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return r.read().decode("utf-8")
+                  except Exception as e:  # noqa: BLE001
+                      last = e
+                      time.sleep(2 * (i + 1))
+              raise RuntimeError(f"{url}: {last}")
+
+
+          def exists(url, tries=3):
+              for i in range(tries):
+                  try:
+                      req = urllib.request.Request(url, headers=HEADERS, method="HEAD")
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return 200 <= r.status < 300
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          return False
+                  except Exception:  # noqa: BLE001
+                      pass
+                  time.sleep(2 * (i + 1))
+              return False
+
+
+          def q(v):
+              return urllib.parse.quote(v, safe="")
+
+
+          def newest_yarn():
+              items = json.loads(fetch(f"https://meta.fabricmc.net/v2/versions/yarn/{MC}"))
+              if not items:
+                  raise RuntimeError("no Yarn builds listed")
+              return max(items, key=lambda i: i.get("build", 0))["version"]
+
+
+          def newest_loader():
+              items = json.loads(fetch("https://meta.fabricmc.net/v2/versions/loader"))
+              for it in items:
+                  if it.get("stable"):
+                      return it["version"]
+              return items[0]["version"]
+
+
+          def newest_fabric_api():
+              xml = fetch(f"{MAVEN}/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml")
+              versions = re.findall(r"<version>([^<]+)</version>", xml)
+              matching = [v for v in versions if v.endswith("+" + MC)]
+              if not matching:
+                  raise RuntimeError(f"no Fabric API build for {MC}")
+              return max(matching, key=lambda v: [int(n) for n in re.findall(r"\d+", v.split("+")[0])])
+
+
+          def choose(name, finder, pom_url, fallback):
+              try:
+                  v = finder()
+                  if exists(pom_url(v)):
+                      print(f"{name}: {v}  (latest, verified on Maven)")
+                      return v
+                  print(f"::warning::{name} {v} was not found on Maven; using fallback {fallback}")
+              except Exception as e:  # noqa: BLE001
+                  print(f"::warning::{name} lookup failed ({e}); using fallback {fallback}")
+              return fallback
+
+
+          yarn = choose("yarn_mappings", newest_yarn,
+                        lambda v: f"{MAVEN}/net/fabricmc/yarn/{q(v)}/yarn-{q(v)}.pom",
+                        os.environ["FALLBACK_YARN"])
+          loader = choose("loader_version", newest_loader,
+                          lambda v: f"{MAVEN}/net/fabricmc/fabric-loader/{q(v)}/fabric-loader-{q(v)}.pom",
+                          os.environ["FALLBACK_LOADER"])
+          api = choose("fabric_version", newest_fabric_api,
+                       lambda v: f"{MAVEN}/net/fabricmc/fabric-api/fabric-api/{q(v)}/fabric-api-{q(v)}.pom",
+                       os.environ["FALLBACK_FABRIC_API"])
+
+
+          def set_prop(text, key, value):
+              pattern = re.compile(rf"^{re.escape(key)}\s*=.*$", re.M)
+              line = f"{key}={value}"
+              if pattern.search(text):
+                  return pattern.sub(lambda m: line, text)
+              return text.rstrip("\n") + "\n" + line + "\n"
+
+
+          text = open(PROPS, encoding="utf-8").read() if os.path.exists(PROPS) else ""
+          for key, value in (
+              ("minecraft_version", MC),
+              ("yarn_mappings", yarn),
+              ("loader_version", loader),
+              ("fabric_version", api),
+              ("loom_version", os.environ["LOOM_VERSION"]),
+              ("org.gradle.jvmargs", "-Xmx3G -Dfile.encoding=UTF-8"),
+          ):
+              text = set_prop(text, key, value)
+          with open(PROPS, "w", encoding="utf-8") as f:
+              f.write(text)
+
+          print("\n--- gradle.properties used for this build ---")
+          print(text)
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write("### Versions used\n\n| Component | Version |\n|---|---|\n")
+                  f.write(f"| Minecraft | {MC} |\n| Yarn | {yarn} |\n| Fabric Loader | {loader} |\n")
+                  f.write(f"| Fabric API | {api} |\n| Loom | {os.environ['LOOM_VERSION']} |\n")
+                  f.write(f"| Gradle | {os.environ['GRADLE_VERSION']} |\n")
+          PY
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
         with:
-          gradle-version: "8.14.3"
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
+      # One automatic retry, but only when the log shows a download / network problem.
+      # Compile errors are NOT retried (retrying cannot fix them).
       - name: Build
-        working-directory: zoyy-nebula
-        run: gradle build --stacktrace
+        working-directory: ${{ env.PROJECT_DIR || '.' }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          attempt=1
+          max_attempts=2
+          while true; do
+            echo "::group::Gradle build (attempt ${attempt}/${max_attempts})"
+            gradle build --stacktrace --no-daemon --console=plain 2>&1 | tee "build-attempt-${attempt}.log"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ]; then
+              break
+            fi
+            if grep -qiE "Could not (GET|HEAD|resolve|download)|Connection (reset|timed out)|Read timed out|Premature end of|Received status code 5[0-9][0-9]|UnknownHostException|SSLHandshakeException|Remote host terminated|Failed to download|Unable to (download|tunnel)" "build-attempt-${attempt}.log"; then
+              echo "::warning::Network-related failure detected, retrying once in 15 seconds"
+              attempt=$((attempt + 1))
+              sleep 15
+              continue
+            fi
+            break
+          done
+          cp "build-attempt-${attempt}.log" build.log
+          exit "$status"
 
-      - name: Upload JAR
-        uses: actions/upload-artifact@v4
+      - name: Verify the mod JAR
+        working-directory: ${{ env.PROJECT_DIR || '.' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar="build/libs/${JAR_NAME}"
+          if [ ! -f "$jar" ]; then
+            echo "Expected $jar was not found. build/libs contains:"
+            ls -la build/libs || true
+            candidate="$(ls -1 build/libs/*.jar 2>/dev/null | grep -vE -- '-(sources|dev|javadoc)\.jar$' | head -n 1 || true)"
+            if [ -z "$candidate" ]; then
+              echo "::error::The build finished but produced no remapped mod JAR."
+              exit 1
+            fi
+            echo "::warning::Using $candidate as the mod JAR"
+            cp "$candidate" "$jar"
+          fi
+
+          listing="$(unzip -l "$jar")"
+          echo "$listing" | head -n 40 || true
+
+          for need in "fabric.mod.json" "zoyynebula.mixins.json" "zoyynebula/ZoyyNebulaClient.class"; do
+            if ! grep -qF -- "$need" <<<"$listing"; then
+              echo "::error::The JAR is missing $need"
+              exit 1
+            fi
+          done
+          if ! grep -qi -- "refmap" <<<"$listing"; then
+            echo "::error::The JAR has no mixin refmap, so the mod would crash when Minecraft starts."
+            exit 1
+          fi
+          if unzip -p "$jar" fabric.mod.json | grep -qF '${version}'; then
+            echo "::error::fabric.mod.json still contains the unexpanded \${version} placeholder."
+            exit 1
+          fi
+
+          size="$(du -h "$jar" | cut -f1)"
+          echo "OK: $jar ($size)"
+          {
+            echo "### Build succeeded"
+            echo
+            echo "\`${JAR_NAME}\` ($size) is attached to this run under **Artifacts**."
+            echo "Put it in your \`mods\` folder together with Fabric API."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the mod JAR
+        uses: actions/upload-artifact@v6
         with:
           name: ZOYY-NEBULA-CLIENT
-          path: zoyy-nebula/build/libs/ZOYY-NEBULA-CLIENT.jar
+          path: ${{ env.PROJECT_DIR }}/build/libs/${{ env.JAR_NAME }}
           if-no-files-found: error
-          
+          retention-days: 30
+
+      # If anything failed: show the exact compiler / Gradle errors right on the run page.
+      - name: Summarize failure
+        if: failure()
+        working-directory: ${{ env.PROJECT_DIR || '.' }}
+        shell: bash
+        run: |
+          log=build.log
+          [ -f "$log" ] || log="$(ls -1 build-attempt-*.log 2>/dev/null | tail -n 1 || true)"
+          [ -n "$log" ] && [ -f "$log" ] || { echo "No Gradle log found (the failure happened before the build step)."; exit 0; }
+          {
+            echo "### Build failed"
+            echo
+            echo "Key lines from the Gradle log (full log: artifact **build-logs**):"
+            echo
+            echo '```'
+            grep -nE "error:|FAILURE:|What went wrong|Execution failed|Could not |Caused by:|cannot find symbol|symbol:|location:" "$log" | head -n 60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "\.java:[0-9]+: error:" "$log" | sort -u | head -n 20 | while IFS= read -r l; do
+            f="${l%%:*}"
+            rest="${l#*:}"
+            ln="${rest%%:*}"
+            msg="${rest#*: error: }"
+            f="${f#"$GITHUB_WORKSPACE"/}"
+            echo "::error file=${f},line=${ln}::${msg}"
+          done || true
+
+      - name: Upload build logs and reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs
+          path: |
+            ${{ env.PROJECT_DIR }}/build.log
+            ${{ env.PROJECT_DIR }}/build-attempt-*.log
+            ${{ env.PROJECT_DIR }}/gradle.properties
+            ${{ env.PROJECT_DIR }}/build/reports/
+            ${{ env.PROJECT_DIR }}/hs_err_pid*.log
+          if-no-files-found: ignore
+          retention-days: 7

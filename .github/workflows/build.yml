@@ -31,16 +31,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # Works whether the project sits in the repo root or inside a sub-folder (e.g. zoyy_v7/).
+      # Finds the project wherever it is: repo root, a sub-folder (e.g. zoyy_v7/), or still packed
+      # inside a source .zip that was uploaded to the repository (it is unpacked automatically).
       - name: Locate Gradle project
         shell: bash
         run: |
           set -euo pipefail
-          found="$(find . -maxdepth 3 -type f -name build.gradle \
-            -not -path '*/.git/*' -not -path '*/node_modules/*' \
-            -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f2)"
+
+          find_project() {
+            find . -maxdepth 5 -type f -name build.gradle \
+              -not -path '*/.git/*' -not -path '*/node_modules/*' \
+              -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f2
+          }
+
+          found="$(find_project)"
+
           if [ -z "$found" ]; then
-            echo "::error::build.gradle was not found (searched 3 levels deep). Upload the project files to the repository."
+            echo "No unpacked project found. Looking for a source .zip in the repository..."
+            while IFS= read -r z; do
+              listing="$(unzip -Z1 "$z" 2>/dev/null || true)"
+              if grep -qE '(^|/)build\.gradle$' <<<"$listing"; then
+                echo "Found source archive: $z"
+                mkdir -p _source
+                unzip -q -o "$z" -d _source
+                break
+              fi
+            done < <(find . -maxdepth 4 -type f -iname '*.zip' -not -path '*/.git/*' -not -path './_source/*')
+            found="$(find_project)"
+          fi
+
+          if [ -z "$found" ]; then
+            echo "Files in the repository (first 60):"
+            find . -maxdepth 3 -not -path './.git' -not -path './.git/*' | head -n 60
+            echo "::error::No build.gradle (and no source .zip containing one) was found. Upload the ZOYY NEBULA source zip, or its extracted files, to the repository root."
             exit 1
           fi
           if [ ! -f "$found/settings.gradle" ]; then
